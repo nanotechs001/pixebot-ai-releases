@@ -1,0 +1,213 @@
+name: Try the installed app
+
+# Installs the app the way a person does, on a fresh machine, starts it, looks at it and closes it (scripts/tryApp.mjs).
+# The builds call it with the installer they have uploaded, so a try that fails by chance is started again in minutes
+# ("Re-run failed jobs") and not with a new build. By hand it takes the installer of an earlier run; the installers of a
+# run are kept for one day. The pictures and the logs are kept for three days, also when it fails.
+
+on:
+  workflow_call:
+    inputs:
+      system:
+        description: 'The system and the processor. Those that have no machine here are left out'
+        type: string
+        required: true
+      ref:
+        description: 'What was built (leave empty for the triggering commit)'
+        type: string
+        default: ''
+    secrets:
+      CODE_TOKEN:
+        description: 'Reads the code when this runs in the public releases repository'
+        required: false
+  workflow_dispatch:
+    inputs:
+      run:
+        description: 'Number of the run that built it: the last number in its address, .../actions/runs/<number>'
+        type: string
+        required: true
+      system:
+        description: 'Which of its installers'
+        type: choice
+        options: [windows-x64, macos-arm64, macos-x64]
+        default: windows-x64
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  try:
+    name: Try ${{ inputs.system }}
+    if: contains(fromJSON('["windows-x64", "macos-arm64", "macos-x64"]'), inputs.system)
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-2022","macos-arm64":"macos-15","macos-x64":"macos-15-intel"}')[inputs.system] }}
+    # All limits below together, so that what comes last still keeps the pictures.
+    timeout-minutes: 75
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        timeout-minutes: 5
+        with:
+          repository: nanotechs001/pixebot-ai
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        timeout-minutes: 5
+        with:
+          node-version: '22'
+
+      # Only what scripts/try-app needs, beside it, in place of the packages of the whole app.
+      - name: Install Playwright
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          version="$(node -p '/"playwright": \["playwright@([^"]+)/.exec(require("fs").readFileSync("bun.lock", "utf8"))[1]')"
+          npm install --prefix scripts/try-app --no-save --no-package-lock "playwright@$version"
+
+      # `windows-x64` of a release, `windows-build-x64-<commit>` of a build started by hand.
+      - name: Fetch the installer
+        shell: bash
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run || github.run_id }}
+          SYSTEM: ${{ inputs.system }}
+        run: |
+          gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --pattern "${SYSTEM%-*}-*${SYSTEM#*-}*" --dir fetched
+          mkdir installer
+          find fetched -type f -name 'Pixebot-AI-*' -exec mv {} installer/ ';'
+          ls -l installer
+
+      - name: Install the app (Windows)
+        if: runner.os == 'Windows'
+        id: windows
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $installer = (Get-Item 'installer/Pixebot-AI-*-win-x64.exe').FullName
+          $setup = Start-Process $installer '/S' -PassThru
+          $null = $setup.Handle # Without it PowerShell forgets the exit code.
+          if (-not $setup.WaitForExit(480000)) { $setup.Kill(); throw 'The installer did not end within 8 minutes' }
+          if ($setup.ExitCode -ne 0) { throw "The installer ended with $($setup.ExitCode); its log is with the pictures" }
+
+          # Where Windows itself looks for what is installed.
+          $entry = 'HKCU:', 'HKLM:' | ForEach-Object { "$_\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" } |
+            Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object DisplayName -like 'Pixebot AI*' | Select-Object -First 1
+          if (-not $entry) { throw 'Windows does not list the app as installed' }
+          $uninstaller = ($entry.QuietUninstallString -split '"')[1]
+          $program = Join-Path (Split-Path $uninstaller) 'PixebotAI.exe'
+          "Installed: $($entry.DisplayName), $program, to be removed with $($entry.QuietUninstallString)"
+          if (-not (Test-Path $program)) { throw "$program is not there" }
+          "program=$program" >> $env:GITHUB_OUTPUT
+          "entry=$($entry.PSPath)" >> $env:GITHUB_OUTPUT
+          "uninstaller=$uninstaller" >> $env:GITHUB_OUTPUT
+          "arguments=$(($entry.QuietUninstallString -split '"')[2].Trim())" >> $env:GITHUB_OUTPUT
+
+      - name: Install the app (Mac)
+        if: runner.os == 'macOS'
+        id: mac
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          image="$RUNNER_TEMP/pixebot-ai-image"
+          hdiutil attach installer/Pixebot-AI-*-mac-*.dmg -nobrowse -readonly -mountpoint "$image"
+          ditto "$image/PixebotAI.app" /Applications/PixebotAI.app
+          # The app is copied; an image that is still busy goes with the machine.
+          hdiutil detach "$image" || true
+          codesign --verify --deep --strict --verbose=1 /Applications/PixebotAI.app
+          echo "program=/Applications/PixebotAI.app/Contents/MacOS/PixebotAI" >> "$GITHUB_OUTPUT"
+
+      - name: Start the app and look at it
+        shell: bash
+        timeout-minutes: 15
+        env:
+          PROGRAM: ${{ steps.windows.outputs.program || steps.mac.outputs.program }}
+        run: node scripts/tryApp.mjs "$PROGRAM" "$RUNNER_TEMP/try-app"
+
+      # A PC without the Visual C++ redistributable cannot load what needs it. scripts/buildCore.js links that runtime into
+      # the core, and a package may bring a program that needs it. This machine has it, so nothing above would notice. The
+      # files of Electron itself do not need it (looked at in the installer of 26 December 2026).
+      - name: Check that nothing in it needs the Visual C++ runtime
+        if: ${{ !cancelled() && steps.windows.outputs.program != '' }}
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          PROGRAM: ${{ steps.windows.outputs.program }}
+        run: |
+          $files = Get-ChildItem (Split-Path $env:PROGRAM) -Recurse -File | Where-Object Extension -in '.exe', '.dll', '.node'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $bad = @()
+          foreach ($file in $files) {
+            # Nothing comes for a file of another system; some packages bring those along.
+            $needs = @(& $dumpbin /nologo /dependents $file.FullName) -match '^\s+\S+\.dll$'
+            "$($file.Name) needs: $("$needs" -replace '\s+', ' ')"
+            if ($needs -match 'VCRUNTIME140|MSVCP140') { $bad += $file.FullName }
+            if ($file.Name -eq 'pixebotcore.exe' -and -not $needs) { throw 'dumpbin could not read pixebotcore.exe' }
+          }
+          if ($bad) { throw "These need the Visual C++ redistributable: $($bad -join ', ')" }
+          exit 0
+
+      - name: Remove the app and say what stays behind (Windows)
+        if: always() && steps.windows.outputs.uninstaller != ''
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          PROGRAM: ${{ steps.windows.outputs.program }}
+          ENTRY: ${{ steps.windows.outputs.entry }}
+          UNINSTALLER: ${{ steps.windows.outputs.uninstaller }}
+          ARGUMENTS: ${{ steps.windows.outputs.arguments }}
+        run: |
+          Start-Process $env:UNINSTALLER $env:ARGUMENTS
+          # It goes on from a copy of itself, so the program that was started ends at once. The entry goes last, after the
+          # files and the shortcuts.
+          $folder = Split-Path $env:PROGRAM
+          for ($i = 0; $i -lt 90 -and ((Test-Path $folder) -or (Test-Path $env:ENTRY)); $i++) { Start-Sleep 1 }
+
+          $places = $env:APPDATA, $env:LOCALAPPDATA, "$env:LOCALAPPDATA\Programs", $env:USERPROFILE, "$env:USERPROFILE\Desktop",
+            "$env:PUBLIC\Desktop", "$env:APPDATA\Microsoft\Windows\Start Menu\Programs", $env:TEMP
+          $left = @($places | Get-ChildItem -Force -Filter '*pixebot*' -ErrorAction SilentlyContinue | ForEach-Object {
+            $size = (Get-ChildItem $_ -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            '- {0} ({1:N1} MB)' -f $_.FullName, ($size / 1MB)
+          })
+          $left += @(Get-Item 'HKCU:\Software\Classes\*pixebot*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' `
+            -ErrorAction SilentlyContinue | Where-Object { "$($_.Name) $($_.GetValue('DisplayName'))" -like '*pixebot*' } |
+            ForEach-Object { "- $($_.Name)" })
+          $said = @('', '### After uninstalling', '') + $(if ($left) { $left } else { 'Nothing of the app is left.' })
+          $said | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          foreach ($one in $env:PROGRAM, $env:ENTRY) {
+            if (Test-Path $one) { "::warning::$one is still there 90 seconds after uninstalling" }
+          }
+
+      # The installer says why it stopped in a log of its own (resources/windows/installer-observability.nsh).
+      - name: Keep what the installer and Windows wrote
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $kept = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/try-app").FullName
+          Copy-Item "$env:TEMP\pixebot-ai-installer-*" $kept
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2 } -MaxEvents 20 -ErrorAction SilentlyContinue |
+            Format-List TimeCreated, ProviderName, Message > "$kept/windows-errors.txt"
+
+      - name: Keep what macOS wrote about a crash
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/try-app"
+          cp ~/Library/Logs/DiagnosticReports/[Pp]ixebot* "$RUNNER_TEMP/try-app/" || echo 'No crash report'
+
+      # A second try of the same run gets a number of its own: the pictures of the one that failed stay.
+      - name: Keep the pictures and the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: try-${{ inputs.system }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/try-app
+          if-no-files-found: warn
+          retention-days: 3
