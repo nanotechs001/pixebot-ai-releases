@@ -1,0 +1,495 @@
+name: Release Pixebot AI (Windows + macOS)
+
+# Builds the Windows x64 installer and the macOS arm64 + x64 DMGs (no certificate yet) from a version tag of the private
+# code repository. When all three are there, it publishes them as one release in the public repository the app reads its
+# updates from.
+#
+# It is started by hand in that public repository, where GitHub's machines cost nothing: scripts/release/publicWorkflows.sh puts
+# this file and try-installer.yml there as they are. The secret CODE_TOKEN there may only read the code. Everybody can
+# read the logs and fetch the artifacts of such a run, so no step may print or upload code. Started here it costs build
+# time and only builds. docs/research/2026-12-release-check.md says how.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag of the code to build and publish (e.g. v0.1.0)'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  BUN_INSTALL_REGISTRY: 'https://registry.npmjs.org/'
+  CODE_REPO: nanotechs001/pixebot-ai
+  RELEASE_TAG: ${{ inputs.tag }}
+  RELEASES_REPO: nanotechs001/pixebot-ai-releases
+
+jobs:
+  # These problems would otherwise stop the release only after two hours of building.
+  check:
+    name: Check the tag and the releases repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      publish: ${{ steps.releases.outputs.publish }}
+    steps:
+      - name: Checkout tag
+        timeout-minutes: 5
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+          persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Check tag matches package.json version
+        timeout-minutes: 1
+        run: |
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            echo "::error::$RELEASE_TAG is a test version. A release goes to everyone who has the app"
+            exit 1
+          fi
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "v${VERSION}" != "${RELEASE_TAG}" ]; then
+            echo "::error::Tag ${RELEASE_TAG} does not match package.json version ${VERSION}"
+            exit 1
+          fi
+
+      # The builds fetch the library for hearing, and the app its model. The addresses are read where they stand.
+      - name: Check that the speech files are there
+        timeout-minutes: 3
+        run: |
+          urls="$(node -e '
+            const { ARCHIVES, urlFor } = require("./scripts/sherpaLibrary.js");
+            const model = require("fs").readFileSync("core/crates/pixebot-voice/src/model.rs", "utf8");
+            const [, name] = model.match(/let name = "([^"]+)";/);
+            const [, url] = model.match(/"(https:[^"]*\{name\}[^"]*)"/);
+            console.log([url.replace("{name}", name), ...Object.keys(ARCHIVES).map((key) => urlFor(key))].join("\n"));
+          ')"
+          missing=0
+          for url in $urls; do
+            curl -fsIL --proto '=https' --retry 3 "$url" > /dev/null || {
+              echo "::error::$url does not answer. docs/research/2026-12-release-check.md says how the speech files get there"
+              missing=1
+            }
+          done
+          exit "$missing"
+
+      - name: Check the releases repository
+        timeout-minutes: 2
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" != "$RELEASES_REPO" ]; then
+            echo "::notice title=This run does not publish::Only a run in $RELEASES_REPO does. The installers wait one day under Artifacts. Publish them with scripts/publishRelease.sh"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Fails when the repository is empty: GitHub makes no release in a repository without a commit.
+          gh api "repos/$RELEASES_REPO/commits?per_page=1" --silent
+          if gh release view "$RELEASE_TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            echo "::error::$RELEASES_REPO already has a release or a draft $RELEASE_TAG. If it is a draft, delete the draft first"
+            exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  windows-x64:
+    name: Build Windows x64
+    needs: check
+    runs-on: windows-2022
+    timeout-minutes: 210
+
+    steps:
+      - name: Checkout tag
+        timeout-minutes: 5
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+          persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Setup Node.js
+        timeout-minutes: 5
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup bun
+        timeout-minutes: 5
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+
+      - name: Setup Python
+        timeout-minutes: 5
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Backend (core/) toolchain, same as core/.github/workflows/release.yml uses for Windows.
+      - name: Setup Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: '1.95.0'
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fix MSVC linker (remove Git's link.exe)
+        timeout-minutes: 1
+        shell: pwsh
+        run: Remove-Item 'C:\Program Files\Git\usr\bin\link.exe' -Force -ErrorAction SilentlyContinue
+
+      # A build that fails or reaches its limit must not cost the next run the build of everything again. Not in the public
+      # repository: a pull request of anybody can read the caches there.
+      - name: Cache cargo
+        if: github.event.repository.private
+        timeout-minutes: 10
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          cache-on-failure: true
+
+      # Hearing on this computer: the library is put in place here and nowhere else. scripts/buildCore.js checks its
+      # SHA-256 and unpacks it before cargo runs; a release without it stops there. A kind of computer that
+      # scripts/sherpaLibrary.js lists as left out on purpose (WITHOUT_HEARING) is built without.
+      - name: Put the library for hearing on this computer in place
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          url="$(node scripts/sherpaLibrary.js url)"
+          dir="$RUNNER_TEMP/sherpa-onnx"
+          mkdir -p "$dir"
+          if [ -n "$url" ]; then curl --fail --location --proto '=https' --retry 3 --output-dir "$dir" --remote-name "$url"; fi
+          echo "PIXEBOT_SHERPA_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
+          echo "PIXEBOT_HEARING_REQUIRED=1" >> "$GITHUB_ENV"
+
+      - name: Cache Electron artifacts
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/.cache/electron
+            ${{ runner.temp }}/.cache/electron-builder
+          key: electron-cache-windows-x64-${{ hashFiles('package.json', 'bun.lock') }}
+          restore-keys: |
+            electron-cache-windows-x64-
+
+      - name: Install dependencies
+        timeout-minutes: 32
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: bun install --frozen-lockfile
+
+      - name: Run postinstall
+        timeout-minutes: 10
+        shell: bash
+        run: bun run postinstall || true
+
+      - name: Setup Windows native dependencies
+        timeout-minutes: 5
+        run: bun install --global node-gyp@13.2.0
+
+      - name: Setup Windows build environment
+        timeout-minutes: 1
+        run: |
+          echo "Setting Windows SDK version for ConPty support"
+          echo "WindowsTargetPlatformVersion=10.0.19041.0" >> $env:GITHUB_ENV
+
+      - name: Setup MSBuild
+        timeout-minutes: 5
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+        with:
+          vs-version: '17.0'
+
+      - name: Rebuild native modules for Electron
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $arch = "x64"
+          $electronVer = (node -p "require('./package.json').devDependencies.electron.replace(/[\^~]/g, '')").Trim()
+          Write-Host "Rebuilding native modules for Electron $electronVer ($arch)"
+
+          # better-sqlite3 13+ ships an N-API prebuild that loads in any Electron; nothing to rebuild.
+          $napiPrebuild = "node_modules/better-sqlite3/prebuilds/win32-$arch.node"
+          if (Test-Path $napiPrebuild) {
+            Write-Host "better-sqlite3 N-API prebuild found: $napiPrebuild"
+            exit 0
+          }
+
+          # prebuild-install first (prebuilt binaries), electron-rebuild as fallback.
+          try {
+            bun x --yes prebuild-install --runtime=electron --target=$electronVer --platform=win32 --arch=$arch --force 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Host "prebuild-install exited with code $LASTEXITCODE" }
+          } catch {
+            Write-Host "prebuild-install failed: $_"
+          }
+
+          $sqliteNode = "node_modules/better-sqlite3/build/Release/better_sqlite3.node"
+          if (-not (Test-Path $sqliteNode)) {
+            Write-Host "prebuild-install didn't produce a binary, trying electron-rebuild..."
+            try { bunx electron-rebuild -f -w better-sqlite3 } catch { Write-Host "electron-rebuild failed: $_" }
+          }
+
+          if (-not (Test-Path $sqliteNode)) {
+            Write-Error "better-sqlite3 native module not found at: $sqliteNode"
+            exit 1
+          }
+          Write-Host "better-sqlite3 found: $sqliteNode"
+          exit 0
+        env:
+          npm_config_runtime: electron
+          npm_config_arch: x64
+          npm_config_target_arch: x64
+          npm_config_disturl: https://electronjs.org/headers
+          MSVS_VERSION: 2022
+          GYP_MSVS_VERSION: 2022
+
+      # Builds the backend from core/ (scripts/prepareLocalCore.js), then the NSIS installer.
+      # No signing: no WIN_CSC_LINK/CSC_LINK is set, so electron-builder skips Windows signing.
+      - name: Build with electron-builder
+        timeout-minutes: 75
+        shell: pwsh
+        run: node scripts/release/quietBuild.js scripts/build-with-builder.js x64 --win --x64
+        env:
+          BUILD_LOG: ${{ github.event.repository.private && 'full' || 'short' }}
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          npm_config_arch: x64
+          npm_config_target_arch: x64
+          npm_config_runtime: electron
+          npm_config_disturl: https://electronjs.org/headers
+          npm_config_build_from_source: true
+          npm_config_cache: ${{ runner.temp }}/.npm
+          ELECTRON_CACHE: ${{ runner.temp }}/.cache/electron
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/.cache/electron-builder
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          MSVS_VERSION: 2022
+          GYP_MSVS_VERSION: 2022
+          WindowsTargetPlatformVersion: 10.0.19041.0
+          _WIN32_WINNT: 0x0A00
+          CI: true
+
+      - name: Collect the release files
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          mkdir release
+          cp out/Pixebot-AI-*-win-x64.exe out/latest.yml release/
+
+      - name: Upload the release files
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    name: Build macOS ${{ matrix.arch }}
+    needs: check
+    # core/ is compiled for the host only (scripts/prepareLocalCore.js), so each arch needs its own runner.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 215
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            update_file: latest-arm64-mac.yml
+          - arch: x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            update_file: latest-mac.yml
+
+    steps:
+      - name: Checkout tag
+        timeout-minutes: 5
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+          persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Setup Node.js
+        timeout-minutes: 5
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup bun
+        timeout-minutes: 5
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+
+      - name: Setup Python
+        timeout-minutes: 5
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: '1.95.0'
+          targets: ${{ matrix.rust_target }}
+
+      # A build that fails or reaches its limit must not cost the next run the build of everything again. Not in the public
+      # repository: a pull request of anybody can read the caches there.
+      - name: Cache cargo
+        if: github.event.repository.private
+        timeout-minutes: 10
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: core
+          cache-on-failure: true
+          key: macos-${{ matrix.arch }}
+
+      # Hearing on this computer: the library is put in place here and nowhere else. scripts/buildCore.js checks its
+      # SHA-256 and unpacks it before cargo runs; a release without it stops there. A kind of computer that
+      # scripts/sherpaLibrary.js lists as left out on purpose (WITHOUT_HEARING) is built without.
+      - name: Put the library for hearing on this computer in place
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          url="$(node scripts/sherpaLibrary.js url)"
+          dir="$RUNNER_TEMP/sherpa-onnx"
+          mkdir -p "$dir"
+          if [ -n "$url" ]; then curl --fail --location --proto '=https' --retry 3 --output-dir "$dir" --remote-name "$url"; fi
+          echo "PIXEBOT_SHERPA_ARCHIVE_DIR=$dir" >> "$GITHUB_ENV"
+          echo "PIXEBOT_HEARING_REQUIRED=1" >> "$GITHUB_ENV"
+
+      - name: Cache Electron artifacts
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/.cache/electron
+            ${{ runner.temp }}/.cache/electron-builder
+          key: electron-cache-macos-${{ matrix.arch }}-${{ hashFiles('package.json', 'bun.lock') }}
+          restore-keys: |
+            electron-cache-macos-${{ matrix.arch }}-
+
+      - name: Install dependencies
+        timeout-minutes: 32
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3.0.2
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: bun install --frozen-lockfile
+
+      - name: Run postinstall
+        timeout-minutes: 10
+        run: bun run postinstall || true
+
+      - name: Rebuild native modules for Electron
+        timeout-minutes: 10
+        run: bunx electron-builder install-app-deps
+        env:
+          npm_config_runtime: electron
+          npm_config_disturl: https://electronjs.org/headers
+          ELECTRON_CACHE: ${{ runner.temp }}/.cache/electron
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/.cache/electron-builder
+
+      # No Apple certificate: scripts/afterSign.js applies an ad-hoc signature and skips notarization.
+      - name: Build with electron-builder
+        timeout-minutes: 90
+        run: node scripts/release/quietBuild.js scripts/build-with-builder.js ${{ matrix.arch }} --mac --${{ matrix.arch }}
+        env:
+          BUILD_LOG: ${{ github.event.repository.private && 'full' || 'short' }}
+          NODE_OPTIONS: '--max-old-space-size=8192'
+          npm_config_arch: ${{ matrix.arch }}
+          npm_config_target_arch: ${{ matrix.arch }}
+          npm_config_runtime: electron
+          npm_config_disturl: https://electronjs.org/headers
+          npm_config_cache: ${{ runner.temp }}/.npm
+          ELECTRON_CACHE: ${{ runner.temp }}/.cache/electron
+          ELECTRON_BUILDER_CACHE: ${{ runner.temp }}/.cache/electron-builder
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+          CI: true
+
+      # electron-builder writes latest-mac.yml on both Macs; the app asks for a file of its own on Apple silicon.
+      - name: Collect the release files
+        timeout-minutes: 1
+        run: |
+          mkdir release
+          cp out/Pixebot-AI-*-mac-${{ matrix.arch }}.dmg out/Pixebot-AI-*-mac-${{ matrix.arch }}.zip release/
+          cp out/latest-mac.yml "release/${{ matrix.update_file }}"
+
+      - name: Upload the release files
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Each installer on a fresh machine. An app that does not start there is not published.
+  try:
+    name: Try
+    needs: [windows-x64, macos]
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [windows-x64, macos-arm64, macos-x64]
+    uses: ./.github/workflows/try-installer.yml
+    with:
+      system: ${{ matrix.system }}
+      ref: refs/tags/${{ inputs.tag }}
+    secrets:
+      CODE_TOKEN: ${{ secrets.CODE_TOKEN }}
+
+  # All three builds or nothing: the app reads its updates from the latest release, so a release without the files of one
+  # system breaks the update check there.
+  publish:
+    name: Publish the release
+    needs: [check, windows-x64, macos, try]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write # The release is made in the repository this runs in.
+    steps:
+      - name: Checkout tag
+        timeout-minutes: 5
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_TOKEN || github.token }}
+          persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Download the release files
+        timeout-minutes: 10
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          # Not the pictures of the try.
+          pattern: '{windows,macos}-*'
+          merge-multiple: true
+
+      - name: Publish the release
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publishRelease.sh "$RELEASE_TAG" dist
